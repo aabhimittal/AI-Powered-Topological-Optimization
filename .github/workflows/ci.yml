@@ -15,7 +15,8 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: |
-          pip install numpy scipy pytest
+          pip install numpy scipy matplotlib pytest
           pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e . --no-deps
       - name: Run tests
         run: pytest -q

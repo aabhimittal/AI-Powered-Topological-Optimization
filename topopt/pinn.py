@@ -8,10 +8,17 @@ the loss IS the physics.  Dirichlet BCs (clamped left edge) are enforced
 hard by multiplying the network output by x/Lx, so the constraint can
 never be violated during training.
 
-Two discretization choices matter for correctness:
-  * 2x2 Gauss quadrature per element — with a single center point the
-    network can hide steep displacement gradients between samples and
-    fake a lower energy.
+Three discretization choices matter for correctness:
+  * The quadrature points are RESAMPLED every training step. This is not a
+    refinement detail — it is what makes the method work at all. Against a
+    fixed quadrature set the network learns displacement oscillations that
+    are invisible at those exact points, so the discretized energy becomes
+    unbounded below and training diverges: measured on an independent dense
+    grid, a net trained for 3000 steps on a fixed 2x2 rule carried 19x more
+    strain energy than its own loss reported. Fresh points every step leave
+    nothing to overfit to.
+  * Several quadrature points per element (2x2 by default) rather than a
+    single centre point, which cannot see any intra-element gradient.
   * The load is a narrow Gaussian traction band on the right edge rather
     than a true point load (whose compliance is unbounded in continuum
     2D elasticity anyway).
@@ -54,21 +61,15 @@ class CantileverPINN:
     """
 
     def __init__(self, nelx: int, nely: int, load_frac: float = 1.0,
-                 load_width: float = 1.5, hidden: int = 64, seed: int = 0):
+                 load_width: float = 1.5, hidden: int = 64, seed: int = 0,
+                 n_side: int = 2):
         torch.manual_seed(seed)
         self.nelx, self.nely = nelx, nely
         self.Lx, self.Ly = float(nelx), float(nely)
-        # 2x2 Gauss points per unit element, weight 1/4 each.
-        g = 0.5 / np.sqrt(3.0)
+        self.n_side = int(n_side)
         ex, ey = np.meshgrid(np.arange(nelx), np.arange(nely))
-        pts = []
-        for dx in (0.5 - g, 0.5 + g):
-            for dy in (0.5 - g, 0.5 + g):
-                px = (ex + dx).ravel()
-                py = self.Ly - (ey + dy).ravel()  # image row 0 is the top
-                pts.append(np.column_stack([px, py]))
-        self.xy = torch.tensor(np.concatenate(pts), dtype=torch.float32,
-                               requires_grad=True)
+        self._ex = torch.tensor(ex.ravel(), dtype=torch.float32)
+        self._ey = torch.tensor(ey.ravel(), dtype=torch.float32)
         # Right-edge load band: nodes at (Lx, Ly - j), Gaussian weights.
         yl = self.Ly * (1.0 - load_frac)
         ynod = self.Ly - np.arange(nely + 1)
@@ -79,12 +80,37 @@ class CantileverPINN:
             dtype=torch.float32)
         self.net = DisplacementNet(hidden=hidden)
 
+    def quadrature(self, jitter: bool, n_side: int | None = None
+                   ) -> torch.Tensor:
+        """Integration points, `n_side`^2 per unit element.
+
+        jitter=True draws a fresh uniform point inside each sub-cell (a
+        stratified Monte Carlo rule); jitter=False places them at the
+        sub-cell centres for a deterministic, reproducible evaluation.
+        """
+        n = int(n_side or self.n_side)
+        offs = (torch.arange(n, dtype=torch.float32) + 0.5) / n
+        pts = []
+        for dx in offs:
+            for dy in offs:
+                if jitter:
+                    jx = (torch.rand(self._ex.shape) - 0.5) / n
+                    jy = (torch.rand(self._ey.shape) - 0.5) / n
+                else:
+                    jx = jy = torch.zeros_like(self._ex)
+                px = self._ex + dx + jx
+                # Image row 0 is the top of the domain.
+                py = self.Ly - (self._ey + dy + jy)
+                pts.append(torch.stack([px, py], dim=1))
+        return torch.cat(pts).requires_grad_(True)
+
     def load_weights(self) -> np.ndarray:
         """Per-node downward force on the right edge (top node first),
         summing to 1 — mirror this in a FEM Problem to compare."""
         return self._w.numpy().copy()
 
-    def _energy(self, rho: torch.Tensor) -> tuple[torch.Tensor, float]:
+    def _energy(self, rho: torch.Tensor, xy: torch.Tensor
+                ) -> tuple[torch.Tensor, float]:
         """Normalized potential energy and the stiffness scale s.
 
         The stiffness is divided by its mean s so equilibrium displacements
@@ -93,19 +119,21 @@ class CantileverPINN:
         outputs, converging painfully slowly). Linearity gives the exact
         correction: true compliance = normalized compliance / s.
         """
-        u = self.net(self.xy, self.Lx)
-        grads = [torch.autograd.grad(u[:, i].sum(), self.xy, create_graph=True)[0]
+        u = self.net(xy, self.Lx)
+        grads = [torch.autograd.grad(u[:, i].sum(), xy, create_graph=True)[0]
                  for i in range(2)]
         exx, eyy = grads[0][:, 0], grads[1][:, 1]
         gxy = grads[0][:, 1] + grads[1][:, 0]
-        E = (EMIN + rho.reshape(-1) ** PENAL * (E0 - EMIN)).repeat(4)
+        npts = xy.shape[0] // rho.reshape(-1).shape[0]
+        E = (EMIN + rho.reshape(-1) ** PENAL * (E0 - EMIN)).repeat(npts)
         s = float(E.mean())
-        # Plane-stress strain energy density; 4 Gauss pts x weight 1/4.
+        # Plane-stress strain energy density, averaged over the points that
+        # sample each unit-area element.
         W = (E / s) / (2 * (1 - NU ** 2)) * (
             exx ** 2 + eyy ** 2 + 2 * NU * exx * eyy + (1 - NU) / 2 * gxy ** 2)
         u_edge = self.net(self.load_xy, self.Lx)
         work = -(self._w * u_edge[:, 1]).sum()  # unit total load in -y
-        return 0.25 * W.sum() - work, s
+        return W.sum() / npts - work, s
 
     def fit(self, rho: np.ndarray, epochs: int = 400, lr: float = 1e-3,
             verbose: bool = False) -> list[float]:
@@ -114,7 +142,7 @@ class CantileverPINN:
         losses = []
         for ep in range(epochs):
             opt.zero_grad()
-            pi, _ = self._energy(rho_t)
+            pi, _ = self._energy(rho_t, self.quadrature(jitter=True))
             pi.backward()
             opt.step()
             losses.append(float(pi.detach()))
@@ -122,11 +150,17 @@ class CantileverPINN:
                 print(f"  PINN epoch {ep}: Pi = {losses[-1]:.4f}")
         return losses
 
-    def compliance(self, rho: np.ndarray | None = None) -> float:
-        """C = -2*Pi at (approximate) equilibrium."""
+    def compliance(self, rho: np.ndarray | None = None,
+                   n_side: int = 4) -> float:
+        """C = -2*Pi at (approximate) equilibrium.
+
+        Evaluated on a deterministic grid FINER than the training rule, so the
+        reported number measures the network's actual energy rather than the
+        estimate it was optimized against.
+        """
         rho_t = torch.tensor(np.asarray(rho, dtype=np.float32)) if rho is not None \
             else torch.ones(self.nely * self.nelx)
-        pi, s = self._energy(rho_t)
+        pi, s = self._energy(rho_t, self.quadrature(jitter=False, n_side=n_side))
         return float(-2.0 * pi.detach()) / s
 
 

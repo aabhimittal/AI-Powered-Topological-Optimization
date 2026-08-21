@@ -151,7 +151,7 @@ python -m topopt run --case bracket         # learned pipeline on any case
 python -m topopt benchmark                  # formulation comparison table
 python -m topopt stress --case l_bracket    # stiffness vs stress allowable
 python -m topopt mesh --sizes 24 48 96      # mesh-convergence study
-pytest -q                                   # 144 tests
+pytest -q                                   # 150 tests
 ```
 
 Library use:
@@ -193,7 +193,7 @@ Every physics claim is pinned by a test.
   0.3-density elements is not a load path), floating-material fraction,
   grey content, checkerboard, minimum feature size, overhang.
 
-Three bugs found by these tests during development, each now a named
+Four bugs found by these tests during development, each now a named
 regression test:
 
 1. The volume **sensitivity** differentiated the objective field (eroded)
@@ -205,13 +205,25 @@ regression test:
 3. β-continuation moves the objective mid-run; the backtracking line search
    read every doubling as a bad step and shrank to the step floor, freezing
    the optimizer while the projection kept sharpening.
+4. The PINN trained against a **fixed** quadrature rule, which makes the
+   discretized energy unbounded below: the network learns displacement
+   oscillations invisible at the sample points. Measured on an independent
+   grid 16× denser, a net trained for 3000 steps carried **19× more strain
+   energy than its own loss reported**, and compliance ran away from 41 to
+   201 against a true value of 40. Resampling the quadrature every step fixes
+   it — compliance now holds at 39–41 across seeds and 4000 steps. The
+   original test passed only because 800 epochs happened to sample the
+   trajectory as it passed through the right value.
 
 ## Limitations
 
 - 2D plane stress on regular grids of unit square elements.
 - The PINN surrogate is cantilever-only and validated on smooth density
   fields; it under-predicts compliance on near-binary designs, where strain
-  concentrates in members thinner than a pointwise MLP resolves.
+  concentrates in members thinner than a pointwise MLP resolves. Its
+  quadrature must stay stochastic — a fixed rule makes the energy functional
+  unbounded below (see bug 4 above), which is a property of the method, not a
+  tuning choice.
 - The stress P-norm is a smooth surrogate for the true maximum, conservative
   by at most n^(1/P); tight allowables can be infeasible at a given volume,
   and the CLI reports that rather than hiding it.

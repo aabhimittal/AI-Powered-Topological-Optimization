@@ -29,6 +29,55 @@ from .validate import audit, mesh_convergence, preflight
 from .vae import train_cvae
 
 
+def run_deep_study(nelx: int = 16, nely: int = 8, volfrac: float = 0.4,
+                   load_frac: float = 1.0, rmin: float = 1.5,
+                   outer_iters: int = 25, inner_epochs: int = 40,
+                   warmup_epochs: int = 2000, seed: int = 0,
+                   verbose: bool = True) -> dict:
+    """Compare the FEM-free PINN-in-the-loop optimizer against uniform
+    density and against SIMP's optimum on the same load case.
+
+    This is the one CLI command that doesn't touch a stiffness matrix during
+    the design loop itself -- topopt.pinn_opt trains a displacement network
+    and the density field together, using an envelope-theorem gradient of
+    the network's own energy. FEM is used here only to independently check
+    the design it produces (see topopt.pinn_opt for why that separation
+    matters and what it cost to get the gradient right).
+    """
+    from .pinn import matched_fem_problem
+    from .pinn_opt import optimize as pinn_optimize
+
+    log = print if verbose else (lambda *a, **k: None)
+    log(f"Deep-energy-method topology optimization ({nelx}x{nely}, "
+        f"volfrac={volfrac})...")
+    res = pinn_optimize(nelx, nely, volfrac=volfrac, load_frac=load_frac,
+                        rmin=rmin, outer_iters=outer_iters,
+                        inner_epochs=inner_epochs, warmup_epochs=warmup_epochs,
+                        seed=seed, verbose=verbose)
+    problem = matched_fem_problem(res.pinn)
+    density = np.clip(res.density, 1e-3, 1.0)
+    c_opt, _, _ = problem.solve(density)
+    c_uniform, _, _ = problem.solve(np.full((nely, nelx), volfrac))
+    x_simp, c_simp, hist_simp = simp(problem, volfrac, rmin=rmin, maxiter=60)
+
+    summary = {
+        "compliance_uniform": float(c_uniform),
+        "compliance_pinn_opt": float(c_opt),
+        "compliance_simp": float(c_simp),
+        "simp_iters": len(hist_simp),
+        "pinn_opt_vs_uniform": float(c_opt / c_uniform),
+        "pinn_opt_vs_simp": float(c_opt / c_simp),
+        "volume": float(res.density.mean()),
+    }
+    log("\n=== FEM-rechecked comparison (never seen by the PINN optimizer) ===")
+    log(f"  uniform density   c = {c_uniform:8.2f}")
+    log(f"  PINN-opt (no FEM) c = {c_opt:8.2f}   "
+        f"({100 * (1 - summary['pinn_opt_vs_uniform']):.0f}% below uniform, "
+        f"{summary['pinn_opt_vs_simp']:.2f}x SIMP's optimum)")
+    log(f"  SIMP optimum      c = {c_simp:8.2f}   ({len(hist_simp)} FEM solves)")
+    return summary
+
+
 def _case(name: str, nelx: int, nely: int, volfrac: float | None):
     kw = {"nelx": nelx, "nely": nely}
     if volfrac is not None:
@@ -243,9 +292,15 @@ def main(argv=None):
                         "to the domain rather than the cell is what makes the "
                         "result mesh independent")
 
+    d = sub.add_parser("deep", help="FEM-free PINN-in-the-loop optimization")
+    d.add_argument("--nelx", type=int, default=16)
+    d.add_argument("--nely", type=int, default=8)
+    d.add_argument("--volfrac", type=float, default=0.4)
+    d.add_argument("--seed", type=int, default=0)
+
     # Back-compatible: bare flags with no subcommand mean `run`.
     argv = list(argv) if argv is not None else None
-    known = {"run", "benchmark", "stress", "mesh", "-h", "--help"}
+    known = {"run", "benchmark", "stress", "mesh", "deep", "-h", "--help"}
     import sys
     raw = sys.argv[1:] if argv is None else argv
     if not raw or raw[0] not in known:
@@ -261,6 +316,9 @@ def main(argv=None):
         return rows
     if args.cmd == "stress":
         return run_stress_study(args.case, nelx=args.nelx, nely=args.nely)
+    if args.cmd == "deep":
+        return run_deep_study(nelx=args.nelx, nely=args.nely,
+                              volfrac=args.volfrac, seed=args.seed)
     if args.cmd == "mesh":
         from .loads import CASES as _C
         builder = lambda n: _C[args.case](nelx=n, nely=max(8, n // 2))

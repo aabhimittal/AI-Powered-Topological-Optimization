@@ -109,8 +109,9 @@ class CantileverPINN:
         summing to 1 — mirror this in a FEM Problem to compare."""
         return self._w.numpy().copy()
 
-    def _energy(self, rho: torch.Tensor, xy: torch.Tensor
-                ) -> tuple[torch.Tensor, float]:
+    def _energy(self, rho: torch.Tensor, xy: torch.Tensor,
+                differentiable_scale: bool = False
+                ) -> tuple[torch.Tensor, torch.Tensor | float]:
         """Normalized potential energy and the stiffness scale s.
 
         The stiffness is divided by its mean s so equilibrium displacements
@@ -118,6 +119,17 @@ class CantileverPINN:
         0.4^3 ~ 0.06 and the unnormalized net would need ~16x larger
         outputs, converging painfully slowly). Linearity gives the exact
         correction: true compliance = normalized compliance / s.
+
+        differentiable_scale controls whether `s` stays in the autograd
+        graph. Net training (fit/compliance) differentiates only w.r.t. the
+        network weights theta, and s = mean(E(rho)) doesn't depend on theta,
+        so detaching it there is free and keeps the scalar a plain float.
+        Differentiating w.r.t. rho itself (topopt.pinn_opt's design
+        sensitivity) is a different story: s depends on rho too, and
+        detaching it silently drops the pi_n * ds/drho product-rule term --
+        which is not a small correction (it was the entire sign and most of
+        the magnitude of the design gradient in one measured case). Pass
+        True there so `s` differentiates correctly along with `pi_n`.
         """
         u = self.net(xy, self.Lx)
         grads = [torch.autograd.grad(u[:, i].sum(), xy, create_graph=True)[0]
@@ -126,7 +138,7 @@ class CantileverPINN:
         gxy = grads[0][:, 1] + grads[1][:, 0]
         npts = xy.shape[0] // rho.reshape(-1).shape[0]
         E = (EMIN + rho.reshape(-1) ** PENAL * (E0 - EMIN)).repeat(npts)
-        s = float(E.mean())
+        s = E.mean() if differentiable_scale else float(E.mean())
         # Plane-stress strain energy density, averaged over the points that
         # sample each unit-area element.
         W = (E / s) / (2 * (1 - NU ** 2)) * (

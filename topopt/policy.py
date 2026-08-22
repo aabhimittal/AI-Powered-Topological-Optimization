@@ -86,3 +86,42 @@ def compliance_reward(problem, volfrac: float, c_ref: float,
         over = max(0.0, float(d.mean()) - volfrac)
         return -c / c_ref - vol_weight * over ** 2
     return reward
+
+
+def case_reward(case, c_ref: float | None = None, vol_weight: float = 10.0,
+                stress_weight: float = 0.0, sigma_ref: float | None = None):
+    """Reward for a full DesignCase, decoded designs projected onto feasibility.
+
+    A decoder knows nothing about bolt holes. Rather than punishing violations
+    after the fact — which wastes most of the search budget learning to avoid
+    them — the decoded field is CLIPPED onto the passive bounds first and then
+    scored. The policy therefore only ever explores manufacturable designs.
+
+    `stress_weight` > 0 adds a peak-stress term, so the latent search can
+    optimize the criterion the part is actually qualified against.
+    """
+    import numpy as _np
+
+    problem = case.problem
+    nely, nelx = problem.nely, problem.nelx
+    lo = _np.zeros((nely, nelx))
+    hi = _np.ones((nely, nelx))
+    if case.passive_solid is not None:
+        lo = _np.where(case.passive_solid, 1.0, lo)
+    if case.passive_void is not None:
+        hi = _np.where(case.passive_void, 0.0, hi)
+    if c_ref is None:
+        c_ref, _, _ = problem.solve(_np.full((nely, nelx), case.volfrac))
+    c_ref = float(c_ref) or 1.0
+
+    def reward(density: _np.ndarray) -> float:
+        d = _np.clip(_np.clip(density, 1e-3, 1.0), lo, _np.maximum(hi, 1e-3))
+        c, _, _ = problem.solve(d)
+        over = max(0.0, float(d.mean()) - case.volfrac)
+        r = -c / c_ref - vol_weight * over ** 2
+        if stress_weight:
+            from .stress import pnorm_stress
+            g, _, _ = pnorm_stress(problem, d)
+            r -= stress_weight * float(g) / (sigma_ref or 1.0)
+        return r
+    return reward

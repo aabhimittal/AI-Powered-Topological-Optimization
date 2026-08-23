@@ -33,6 +33,7 @@ flowchart LR
 | `loads` | design-case library: cantilever, MBB, Michell, bridge, L-bracket, bearing bracket, multi-load cantilever |
 | `validate` | connectivity and floating material, grey content, checkerboard, mesh convergence, pre-flight and manufacturability audits |
 | `vae` / `policy` / `data` / `pinn` | conditional VAE over designs, REINFORCE latent search, dataset generation, deep-energy-method PINN surrogate |
+| `pinn_opt` | FEM-free topology optimization: density and displacement network trained jointly, no stiffness matrix ever assembled during the design loop |
 
 ## Why this shape
 
@@ -59,6 +60,15 @@ length scale.
 non-monotone in density — adding material can raise peak stress and always
 adds dead load. `optim.mirror_descent` is an exponentiated-gradient step with
 backtracking that handles either sign natively.
+
+**The gradient doesn't have to come from an adjoint FEM solve.** Everywhere
+else, the design-update gradient comes from assembling K(rho), factorizing,
+and solving twice. `pinn_opt` replaces both linear solves with a neural
+network: a displacement net is trained toward equilibrium for the current
+density by minimizing potential energy (the same Deep Energy Method `pinn`
+uses), then an envelope-theorem gradient of that energy — differentiating
+through the frozen, near-equilibrium net — drives the density update. FEM
+never appears inside the loop; it is used only to check the answer.
 
 **The VAE has to know what job it is doing.** An unconditional model learns
 "structures that look like the training set", so an unseen boundary-condition
@@ -141,6 +151,24 @@ The learned pipeline reaches a 14% better design in under a third of the
 solver iterations, and passes the full QA audit (connected, no floating
 material, 4.8% grey, load path intact).
 
+### FEM-free optimization — `python -m topopt deep`
+
+16×8 cantilever, 40% volume, no stiffness matrix assembled during the design
+loop. FEM is used only to independently recheck the finished design:
+
+| design | FEM-rechecked compliance |
+|---|---|
+| uniform density | 625.5 |
+| PINN-in-the-loop (this module) | 320–365 (42–49% below uniform, across 4 seeds) |
+| SIMP optimum (162.8) | 2.0–2.3× |
+
+It reliably finds real structure — a recognizable cantilever topology with
+material along the top and bottom edges and diagonal bracing, the same
+qualitative shape SIMP finds — using only a neural network as the physics
+engine. It is not competitive with SIMP (which is both exact and ~100×
+faster at this mesh size); see the module docstring and Limitations for why
+this is a demonstration, not the production path.
+
 ## Quickstart
 
 ```bash
@@ -151,7 +179,8 @@ python -m topopt run --case bracket         # learned pipeline on any case
 python -m topopt benchmark                  # formulation comparison table
 python -m topopt stress --case l_bracket    # stiffness vs stress allowable
 python -m topopt mesh --sizes 24 48 96      # mesh-convergence study
-pytest -q                                   # 150 tests
+python -m topopt deep --nelx 16 --nely 8    # FEM-free PINN-in-the-loop design
+pytest -q                                   # 159 tests
 ```
 
 Library use:
@@ -214,6 +243,29 @@ regression test:
    it — compliance now holds at 39–41 across seeds and 4000 steps. The
    original test passed only because 800 epochs happened to sample the
    trajectory as it passed through the right value.
+5. `pinn_opt`'s design gradient differentiates the PINN's energy w.r.t. rho
+   holding the network weights fixed. `_energy` internally rescales by
+   `s = mean(E(rho))` for numerical conditioning and detaches `s` from
+   autograd by default — correct when differentiating w.r.t. the network
+   weights (where `s` genuinely doesn't depend on theta), silently wrong
+   when differentiating w.r.t. rho (where it does): the dropped
+   `pi_n * ds/drho` term flipped the gradient's sign almost everywhere and
+   made the optimizer's own compliance estimate climb every single step.
+   Caught by finite-differencing the gradient directly, not by the
+   optimization outcome looking wrong (see #6 for why that outcome even
+   looked plausible enough not to notice on its own).
+6. The first fix for #5 (`differentiable_scale=True`) was necessary but not
+   sufficient. `_energy` returns `pi_n = strain/s - work` — only the strain
+   term is divided by `s`, so `pi_n * s` (the obvious way to "undo" the
+   rescale) is **not** the true potential energy; it's off by a
+   `work·(s - 1/s)`-shaped error that happened to still point in a
+   compliance-reducing direction on the meshes tested, which is exactly what
+   made it dangerous. The correct, FEM-validated quantity is `pi_n / s` — the
+   same combination `CantileverPINN.compliance()` already used. A test that
+   independently recomputed the optimizer's own reported compliance caught
+   a 250× discrepancy immediately; the finite-difference check alone had
+   passed, because it was self-consistently checking the wrong formula
+   against itself.
 
 ## Limitations
 
@@ -232,3 +284,8 @@ regression test:
   but is not guaranteed to be the optimum of the exact robust problem.
 - Optimality Criteria and mirror descent are local methods; neither claims a
   global optimum.
+- `pinn_opt`'s FEM-free optimizer is meaningfully worse than SIMP (2.0–2.3×
+  its optimum in the case measured) and reliably beats only a uniform
+  baseline, not a claim of competitive performance; it is a demonstration
+  that the FEM-free approach finds real structure at all, not a replacement
+  for `run_pipeline`.
